@@ -28,9 +28,11 @@ from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from src.config import settings
+from src.agents.writer import renumber_citations
 from src.graph import create_graph
 from src.persistence import get_checkpointer, get_session_manager
-from src.state import create_initial_state
+from src.state import SourceType, create_initial_state, empty_llm_stats
+from src.utils.llm import LLMCallError, llm_run_context, validate_startup_models
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,10 @@ class ResearchRequest(BaseModel):
 
     query: str = Field(..., min_length=3, max_length=2000, description="The research question")
     max_iterations: int = Field(default=3, ge=1, le=10, description="Maximum research iterations")
+    sources: list[SourceType] | None = Field(
+        default=None,
+        description="Optional forced sources (e.g. ['arxiv', 'edgar', 'web']); defaults to auto-select",
+    )
 
 
 class FeedbackRequest(BaseModel):
@@ -68,6 +74,13 @@ class SessionStatusResponse(BaseModel):
     report: str = ""
     created_at: float
     updated_at: float
+    citation_support_rate: float = 0.0
+    citation_coverage: float = 0.0
+    degraded: bool = False
+    degraded_reasons: list[str] = Field(default_factory=list)
+    llm_stats: dict[str, Any] = Field(default_factory=empty_llm_stats)
+    sources: dict[str, dict] = Field(default_factory=dict)
+    evidence: dict[str, dict] = Field(default_factory=dict)
 
 
 class HealthResponse(BaseModel):
@@ -88,8 +101,9 @@ _event_queues: dict[str, set[asyncio.Queue]] = defaultdict(set)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize persistence on startup, cleanup on shutdown."""
+    """Initialize persistence on startup, validate Gemini models, cleanup on shutdown."""
     logger.info("Starting Multi-Agent Research Assistant server")
+    await validate_startup_models()
     # Initialize checkpointer and session manager eagerly
     await get_checkpointer()
     get_session_manager()
@@ -125,128 +139,359 @@ app.add_middleware(
 # ── Background research runner ───────────────────────────────
 
 
+async def _broadcast_sse(thread_id: str, event_type: str, data: dict[str, Any]) -> None:
+    """Broadcast an SSE event payload to all queues subscribed to ``thread_id``."""
+    if thread_id in _event_queues:
+        payload = {"type": event_type, "data": data}
+        for queue in _event_queues[thread_id]:
+            await queue.put(payload)
+
+
 async def _run_research_background(
     thread_id: str,
     query: str,
     max_iterations: int,
     initial_input: Any = None,
+    forced_sources: list[SourceType] | None = None,
 ) -> None:
     """Execute the research graph in the background.
 
     Updates the session record and broadcasts updates to connected SSE clients.
     """
     session_mgr = get_session_manager()
-    try:
-        checkpointer = await get_checkpointer()
-        graph = create_graph(checkpointer=checkpointer)
+    with llm_run_context() as run_tracker:
+        try:
+            checkpointer = await get_checkpointer()
+            graph = create_graph(checkpointer=checkpointer)
 
-        config = {"configurable": {"thread_id": thread_id}}
+            config = {"configurable": {"thread_id": thread_id}}
 
-        # If no initial_input, this is a fresh start
-        if initial_input is None:
-            initial_input = create_initial_state(query, max_iterations=max_iterations)
+            # If no initial_input, this is a fresh start
+            if initial_input is None:
+                initial_input = create_initial_state(
+                    query,
+                    max_iterations=max_iterations,
+                    forced_sources=forced_sources,
+                )
 
-        last_state = initial_input
+            last_state = initial_input
+            max_revisions = (
+                initial_input.get("max_revisions", settings.research.max_revisions)
+                if isinstance(initial_input, dict)
+                else settings.research.max_revisions
+            )
+            current_revision_count = 0
 
-        # Stream graph updates and broadcast to queues
-        async for event in graph.astream(initial_input, config=config, stream_mode="updates"):
-            for node_name, node_output in event.items():
-                # Skip internal LangGraph events like __interrupt__
-                if node_name.startswith("__"):
-                    continue
-                last_state = node_output
-                sse_event = _map_node_to_sse_event(node_name, node_output)
-                
-                # Broadcast to all listening queues
-                if thread_id in _event_queues:
-                    payload = {"type": sse_event["type"], "data": sse_event["data"]}
-                    for queue in _event_queues[thread_id]:
-                        await queue.put(payload)
+            # Stream graph updates and broadcast to queues
+            async for event in graph.astream(initial_input, config=config, stream_mode="updates"):
+                for node_name, node_output in event.items():
+                    # Skip internal LangGraph events like __interrupt__
+                    if node_name.startswith("__"):
+                        continue
+                    last_state = node_output
+                    if isinstance(node_output, dict) and "revision_count" in node_output:
+                        current_revision_count = int(node_output["revision_count"])
 
-        # ── Check if graph paused for HITL interrupt ─────────
-        graph_state = await graph.aget_state(config)
-        is_interrupted = bool(graph_state.next)
+                    sse_event = _map_node_to_sse_event(node_name, node_output)
+                    await _broadcast_sse(thread_id, sse_event["type"], sse_event["data"])
 
-        if is_interrupted:
-            # Graph is paused at interrupt_before (human_review node).
-            # Send a human_review event so the frontend shows the HITL modal,
-            # then exit WITHOUT sending "complete".
-            logger.info("Research paused for human review: %s", thread_id)
+                    # Emit Critic lifecycle events for the bounded revision loop
+                    if node_name == "writer":
+                        draft_ver = (
+                            node_output.get("draft_version", 1)
+                            if isinstance(node_output, dict)
+                            else 1
+                        )
+                        await _broadcast_sse(
+                            thread_id,
+                            "critic_started",
+                            {
+                                "node": "critic",
+                                "agent": "Critic",
+                                "draft_version": draft_ver,
+                                "message": f"Reviewing draft v{draft_ver}...",
+                            },
+                        )
+                    elif node_name == "gap_checker" and isinstance(node_output, dict):
+                        exit_reason = node_output.get("loop_exit_reason")
+                        if exit_reason:
+                            await _broadcast_sse(
+                                thread_id,
+                                "loop_exit",
+                                {
+                                    "node": "gap_checker",
+                                    "agent": "Gap Checker",
+                                    "exit_reason": exit_reason,
+                                    "message": f"Research loop exited: {exit_reason}",
+                                },
+                            )
+                    elif node_name == "critic" and isinstance(node_output, dict):
+                        history = node_output.get("critique_history") or []
+                        latest = history[-1] if history and isinstance(history[-1], dict) else {}
+                        score = latest.get("overall_score", 0)
+                        verdict = latest.get(
+                            "verdict",
+                            "error" if node_output.get("degraded") else "revise",
+                        )
+                        issues = latest.get("issues") or []
+                        issue_count = len(issues)
+                        support_rate = node_output.get("citation_support_rate", 0.0)
+                        coverage = node_output.get("citation_coverage", 0.0)
+                        is_degraded_step = bool(node_output.get("degraded")) or verdict == "error"
+                        reasons = list(node_output.get("degraded_reasons") or [])
 
-            # Build the HITL event payload from the current graph state
-            state_values = graph_state.values or {}
-            analysis = state_values.get("analysis") or {}
-            messages = state_values.get("messages", [])
-            
-            reason = state_values.get("clarification_question")
-            if not reason:
-                reason = "The research agents need your input to proceed."
-                if messages and hasattr(messages[-1], "content"):
-                    msg_content = messages[-1].content
-                    if isinstance(msg_content, str) and "Human review requested:" in msg_content:
-                        reason = msg_content.split("Human review requested:")[-1].strip()
+                        await _broadcast_sse(
+                            thread_id,
+                            "critic_verdict",
+                            {
+                                "node": "critic",
+                                "agent": "Critic",
+                                "score": score,
+                                "verdict": verdict,
+                                "degraded": is_degraded_step,
+                                "degraded_reasons": reasons,
+                                "issue_count": issue_count,
+                                "citation_support_rate": support_rate,
+                                "citation_coverage": coverage,
+                                "message": (
+                                    f"Critic failed — verdict=error ({'; '.join(reasons) or latest.get('error', 'unknown error')})"
+                                    if verdict == "error"
+                                    else f"Score {score}/10 — {verdict} "
+                                    f"({issue_count} issue{'s' if issue_count != 1 else ''}, "
+                                    f"support {support_rate:.0%}, coverage {coverage:.0%})"
+                                ),
+                            },
+                        )
 
-            hitl_payload = {
-                "type": "human_review",
-                "data": {
-                    "node": "human_review",
-                    "agent": "Reviewer",
-                    "status": "awaiting_human_review",
-                    "message": "Awaiting Human Review",
-                    "reason": reason,
-                    "conflicts": analysis.get("conflicts", []),
-                    "findings": analysis.get("key_findings", []),
-                    "gaps": analysis.get("knowledge_gaps", []),
-                },
+                        if is_degraded_step:
+                            await _broadcast_sse(
+                                thread_id,
+                                "degraded",
+                                {
+                                    "node": "critic",
+                                    "agent": "Critic",
+                                    "reasons": reasons,
+                                    "message": "; ".join(reasons) or "Run marked degraded after Critic error",
+                                },
+                            )
+
+                        if verdict == "revise" and current_revision_count < max_revisions:
+                            await _broadcast_sse(
+                                thread_id,
+                                "revision_started",
+                                {
+                                    "node": "writer",
+                                    "agent": "Writer",
+                                    "revision": current_revision_count + 1,
+                                    "issue_count": issue_count,
+                                    "message": (
+                                        f"Revision {current_revision_count + 1} started "
+                                        f"({issue_count} issues to address)"
+                                    ),
+                                },
+                            )
+
+            # ── Check if graph paused for HITL interrupt ─────────
+            graph_state = await graph.aget_state(config)
+            is_interrupted = bool(graph_state.next)
+            state_values = dict(graph_state.values or {})
+
+            if is_interrupted:
+                # Graph is paused at interrupt_before (human_review node).
+                # Send a human_review event so the frontend shows the HITL modal,
+                # then exit WITHOUT sending "complete".
+                logger.info("Research paused for human review: %s", thread_id)
+
+                analysis = state_values.get("analysis") or {}
+                messages = state_values.get("messages", [])
+
+                reason = state_values.get("clarification_question")
+                if not reason:
+                    reason = "The research agents need your input to proceed."
+                    if messages and hasattr(messages[-1], "content"):
+                        msg_content = messages[-1].content
+                        if isinstance(msg_content, str) and "Human review requested:" in msg_content:
+                            reason = msg_content.split("Human review requested:")[-1].strip()
+
+                await _broadcast_sse(
+                    thread_id,
+                    "human_review",
+                    {
+                        "node": "human_review",
+                        "agent": "Reviewer",
+                        "status": "awaiting_human_review",
+                        "message": "Awaiting Human Review",
+                        "reason": reason,
+                        "conflicts": analysis.get("conflicts", []),
+                        "findings": analysis.get("key_findings", []),
+                        "gaps": analysis.get("knowledge_gaps", []),
+                    },
+                )
+
+                await session_mgr.save_session(
+                    thread_id=thread_id,
+                    query=query,
+                    status="awaiting_human_review",
+                    metadata={
+                        "iteration": state_values.get("iteration", 0),
+                        "llm_stats": state_values.get("llm_stats") or run_tracker.to_dict(),
+                    },
+                    sources=state_values.get("sources") or {},
+                    evidence=state_values.get("evidence") or {},
+                    citation_support_rate=float(state_values.get("citation_support_rate", 0.0)),
+                )
+                # Do NOT send "complete" — the graph is paused, not done
+                return
+
+            # ── Graph completed normally (or failed empty-evidence guard) ─
+            final_state = state_values or (last_state if isinstance(last_state, dict) else {})
+            llm_stats = final_state.get("llm_stats") or run_tracker.to_dict()
+            if final_state.get("status") == "failed":
+                err_msg = "; ".join(final_state.get("errors") or ["No evidence retrieved"])
+                await session_mgr.save_session(
+                    thread_id=thread_id,
+                    query=query,
+                    status="failed",
+                    metadata={"error": err_msg, "llm_stats": llm_stats},
+                    sources=final_state.get("sources") or {},
+                    evidence={},
+                    citation_support_rate=0.0,
+                )
+                await _broadcast_sse(
+                    thread_id,
+                    "error",
+                    {"message": err_msg, "status": "failed", "llm_stats": llm_stats},
+                )
+                return
+
+            report = final_state.get("report", "")
+            sources = final_state.get("sources") or {}
+            evidence = final_state.get("evidence") or {}
+            citation_map: dict[str, int] = {}
+            if report and sources:
+                report, citation_map = renumber_citations(report, sources)
+                await _broadcast_sse(
+                    thread_id,
+                    "report",
+                    {"node": "writer", "agent": "Writer", "content": report, "citation_map": citation_map},
+                )
+            retrieval_stats = final_state.get("retrieval_stats") or {
+                "retrieved_sources": len(sources),
+                "cited_sources": len(citation_map),
             }
-            if thread_id in _event_queues:
-                for queue in _event_queues[thread_id]:
-                    await queue.put(hitl_payload)
+            logger.info(
+                "Run retrieval summary (%s): retrieved=%d, cited=%d",
+                thread_id,
+                retrieval_stats.get("retrieved_sources", len(sources)),
+                retrieval_stats.get("cited_sources", len(citation_map)),
+            )
+
+            per_node_failures = (llm_stats or {}).get("per_node_failures") or {}
+            degraded_reasons = list(final_state.get("degraded_reasons") or [])
+            degraded = bool(final_state.get("degraded")) or bool(
+                per_node_failures.get("analyst") or per_node_failures.get("critic")
+            )
+            if per_node_failures.get("analyst") and not any(
+                "analyst" in r.lower() for r in degraded_reasons
+            ):
+                degraded_reasons.append("Analyst step failed")
+            if per_node_failures.get("critic") and not any(
+                "critic" in r.lower() for r in degraded_reasons
+            ):
+                degraded_reasons.append("Critic step failed")
+
+            status = "degraded" if degraded else "complete"
+            citation_support_rate = float(final_state.get("citation_support_rate", 0.0))
+            citation_coverage = float(final_state.get("citation_coverage", 0.0))
 
             await session_mgr.save_session(
                 thread_id=thread_id,
                 query=query,
-                status="awaiting_human_review",
-                metadata={"iteration": state_values.get("iteration", 0)},
+                status=status,
+                report=report,
+                metadata={
+                    "iteration": final_state.get("iteration", 0),
+                    "draft_version": final_state.get("draft_version", 1),
+                    "revision_count": final_state.get("revision_count", 0),
+                    "citation_support_rate": citation_support_rate,
+                    "citation_coverage": citation_coverage,
+                    "loop_exit_reason": final_state.get("loop_exit_reason", ""),
+                    "degraded": degraded,
+                    "degraded_reasons": degraded_reasons,
+                    "llm_stats": llm_stats,
+                    "retrieval_stats": retrieval_stats,
+                    "citation_map": citation_map,
+                },
+                sources=sources,
+                evidence=evidence,
+                citation_support_rate=citation_support_rate,
+                citation_coverage=citation_coverage,
             )
-            # Do NOT send "complete" — the graph is paused, not done
-            return
 
-        # ── Graph completed normally ─────────────────────────
-        final_state = last_state if isinstance(last_state, dict) else {}
-        report = final_state.get("report", "")
-        status = final_state.get("status", "complete")
-        
-        await session_mgr.save_session(
-            thread_id=thread_id,
-            query=query,
-            status=status,
-            report=report,
-            metadata={"iteration": final_state.get("iteration", 0)},
-        )
+            # Signal completion to queues with citation accuracy & LLM telemetry
+            await _broadcast_sse(
+                thread_id,
+                "complete",
+                {
+                    "message": (
+                        "Research complete (degraded)"
+                        if degraded
+                        else "Research complete"
+                    ),
+                    "status": status,
+                    "degraded": degraded,
+                    "degraded_reasons": degraded_reasons,
+                    "llm_stats": llm_stats,
+                    "retrieval_stats": retrieval_stats,
+                    "citation_map": citation_map,
+                    "citation_support_rate": citation_support_rate,
+                    "citation_coverage": citation_coverage,
+                    "loop_exit_reason": final_state.get("loop_exit_reason", ""),
+                    "draft_version": final_state.get("draft_version", 1),
+                    "revision_count": final_state.get("revision_count", 0),
+                    "sources": sources,
+                },
+            )
 
-        # Signal completion to queues
-        if thread_id in _event_queues:
-            for queue in _event_queues[thread_id]:
-                await queue.put({"type": "complete", "data": {"message": "Research complete"}})
-
-    except asyncio.CancelledError:
-        logger.info("Research task cancelled: %s", thread_id)
-        await session_mgr.save_session(thread_id=thread_id, query=query, status="cancelled")
-    except Exception as e:
-        logger.exception("Research task failed: %s", thread_id)
-        await session_mgr.save_session(
-            thread_id=thread_id,
-            query=query,
-            status="error",
-            metadata={"error": str(e)},
-        )
-        # Signal error to queues
-        if thread_id in _event_queues:
-            for queue in _event_queues[thread_id]:
-                await queue.put({"type": "error", "data": {"message": str(e)}})
-    finally:
-        _active_tasks.pop(thread_id, None)
+        except asyncio.CancelledError:
+            logger.info("Research task cancelled: %s", thread_id)
+            await session_mgr.save_session(
+                thread_id=thread_id,
+                query=query,
+                status="cancelled",
+                metadata={"llm_stats": run_tracker.to_dict()},
+            )
+        except Exception as e:
+            logger.exception("Research task failed: %s", thread_id)
+            llm_stats = run_tracker.to_dict()
+            failed_node = e.node if isinstance(e, LLMCallError) else ""
+            err_msg = str(e)
+            await session_mgr.save_session(
+                thread_id=thread_id,
+                query=query,
+                status="failed",
+                metadata={
+                    "error": err_msg,
+                    "degraded": True,
+                    "degraded_reasons": [err_msg],
+                    "failed_node": failed_node,
+                    "llm_stats": llm_stats,
+                },
+            )
+            # Signal error to queues
+            await _broadcast_sse(
+                thread_id,
+                "error",
+                {
+                    "message": err_msg,
+                    "status": "failed",
+                    "degraded": True,
+                    "failed_node": failed_node,
+                    "llm_stats": llm_stats,
+                },
+            )
+        finally:
+            _active_tasks.pop(thread_id, None)
 
 
 # ── Endpoints ────────────────────────────────────────────────
@@ -271,7 +516,12 @@ async def start_research(request: ResearchRequest) -> ResearchResponse:
 
     # Launch background research task
     task = asyncio.create_task(
-        _run_research_background(thread_id, request.query, request.max_iterations)
+        _run_research_background(
+            thread_id,
+            request.query,
+            request.max_iterations,
+            forced_sources=request.sources,
+        )
     )
     _active_tasks[thread_id] = task
 
@@ -295,8 +545,49 @@ async def stream_research(thread_id: str):
                 yield {"event": "message", "data": json.dumps({"type": "error", "data": {"message": "Session not found"}})}
                 return
 
-            if session.status in ["complete", "error", "cancelled"] and thread_id not in _active_tasks:
-                yield {"event": "message", "data": json.dumps({"type": "complete", "data": {"message": "Research already finished"}})}
+            if session.status in ["error", "failed"] and thread_id not in _active_tasks:
+                meta = session.metadata or {}
+                err_msg = meta.get("error", "Research failed")
+                yield {
+                    "event": "message",
+                    "data": json.dumps(
+                        {
+                            "type": "error",
+                            "data": {
+                                "message": err_msg,
+                                "status": session.status,
+                                "degraded": True,
+                                "llm_stats": meta.get("llm_stats", empty_llm_stats()),
+                            },
+                        }
+                    ),
+                }
+                return
+
+            if session.status in ["complete", "degraded", "cancelled"] and thread_id not in _active_tasks:
+                meta = session.metadata or {}
+                degraded = session.status == "degraded" or bool(meta.get("degraded"))
+                yield {
+                    "event": "message",
+                    "data": json.dumps(
+                        {
+                            "type": "complete",
+                            "data": {
+                                "message": (
+                                    "Research finished in degraded mode"
+                                    if degraded
+                                    else "Research already finished"
+                                ),
+                                "status": session.status,
+                                "degraded": degraded,
+                                "degraded_reasons": meta.get("degraded_reasons", []),
+                                "llm_stats": meta.get("llm_stats", empty_llm_stats()),
+                                "citation_support_rate": session.citation_support_rate,
+                                "citation_coverage": session.citation_coverage,
+                            },
+                        }
+                    ),
+                }
                 return
 
             # Stream from the queue
@@ -339,9 +630,14 @@ def _map_node_to_sse_event(node_name: str, output: dict) -> dict[str, Any]:
     """
     _AGENT_DISPLAY_NAMES: dict[str, str] = {
         "supervisor": "Planner",
+        "source_selector": "Source Router",
         "web_searcher": "Searcher",
+        "arxiv_retriever": "arXiv Retriever",
+        "edgar_retriever": "SEC EDGAR Retriever",
         "content_reader": "Extractor",
+        "evidence_guard": "Evidence Guard",
         "analyst": "Analyzer",
+        "gap_checker": "Gap Checker",
         "critic": "Critic",
         "writer": "Writer",
         "human_review": "Reviewer",
@@ -349,9 +645,14 @@ def _map_node_to_sse_event(node_name: str, output: dict) -> dict[str, Any]:
 
     event_map: dict[str, str] = {
         "supervisor": "status",
+        "source_selector": "status",
         "web_searcher": "search_result",
+        "arxiv_retriever": "content",
+        "edgar_retriever": "content",
         "content_reader": "content",
+        "evidence_guard": "status",
         "analyst": "analysis",
+        "gap_checker": "status",
         "critic": "status",
         "writer": "report",
     }
@@ -451,6 +752,7 @@ async def get_status(thread_id: str) -> SessionStatusResponse:
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
+    meta = session.metadata or {}
     return SessionStatusResponse(
         thread_id=session.thread_id,
         query=session.query,
@@ -458,6 +760,13 @@ async def get_status(thread_id: str) -> SessionStatusResponse:
         report=session.report,
         created_at=session.created_at,
         updated_at=session.updated_at,
+        citation_support_rate=session.citation_support_rate,
+        citation_coverage=session.citation_coverage,
+        degraded=bool(meta.get("degraded")) or session.status == "degraded",
+        degraded_reasons=list(meta.get("degraded_reasons") or []),
+        llm_stats=meta.get("llm_stats") or empty_llm_stats(),
+        sources=session.sources,
+        evidence=session.evidence,
     )
 
 

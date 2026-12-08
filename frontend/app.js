@@ -6,7 +6,8 @@
   'use strict';
 
   // ── Configuration ──────────────────────────────────────────
-  const API_BASE = 'http://localhost:8000';
+  const API_BASE =
+    window.location.protocol === 'file:' ? 'http://localhost:8000' : window.location.origin;
 
   // ── State ──────────────────────────────────────────────────
   const state = {
@@ -381,11 +382,38 @@
       case 'human_review':
         handleHumanReviewEvent(data);
         break;
+      case 'critic_started':
+        updatePipeline('critic');
+        addActivityEvent('status', '⚖️', 'Critic', data.message || 'Reviewing draft...');
+        break;
+      case 'critic_verdict':
+        updatePipeline('critic');
+        addActivityEvent(
+          data.verdict === 'error' || data.degraded ? 'error' : 'analysis',
+          data.verdict === 'error' || data.degraded ? '⚠️' : '⚖️',
+          'Critic',
+          data.message ||
+            `Score ${data.score ?? '?'}/10 — ${data.verdict || ''} (${data.issue_count ?? 0} issues)`
+        );
+        break;
+      case 'degraded':
+        addActivityEvent(
+          'error',
+          '⚠️',
+          data.agent || 'System',
+          data.message || 'Run marked degraded'
+        );
+        showToast(data.message || 'Run marked degraded', 'error');
+        break;
+      case 'revision_started':
+        updatePipeline('writer');
+        addActivityEvent('status', '✍️', 'Writer', data.message || 'Revising draft...');
+        break;
       case 'error':
         handleErrorEvent(data);
         break;
       case 'complete':
-        handleCompleteEvent();
+        handleCompleteEvent(data);
         break;
       default:
         addActivityEvent('status', '⚙️', 'System', JSON.stringify(data));
@@ -497,21 +525,64 @@
     updatePipeline('reviewer');
   }
 
-  function handleErrorEvent(data) {
-    const message = data.message || 'An unknown error occurred';
-    addActivityEvent('error', '❌', 'Error', message);
-    showToast(message, 'error');
+  function formatLlmStatsHtml(stats) {
+    if (!stats || typeof stats !== 'object') return '';
+    const calls = stats.calls ?? 0;
+    const retries = stats.retries ?? 0;
+    const fallbacks = stats.fallbacks_used ?? 0;
+    const failCodes = Object.entries(stats.failures_by_status_code || {})
+      .map(([k, v]) => `${k}:${v}`)
+      .join(', ');
+    const summary = `LLM calls: ${calls} | Retries: ${retries} | Fallbacks: ${fallbacks}${failCodes ? ` | Failures: ${failCodes}` : ''}`;
+    return `<div class="event-details"><div class="event-details-item">${escapeHtml(summary)}</div></div>`;
   }
 
-  function handleCompleteEvent() {
+  function handleErrorEvent(data) {
+    const message = data.message || 'An unknown error occurred';
     state.isResearching = false;
     if (state.eventSource) {
       state.eventSource.close();
       state.eventSource = null;
     }
     markResearchComplete();
-    addActivityEvent('complete', '✅', 'System', 'Research complete!');
-    showToast('Research complete!', 'success');
+    addActivityEvent('error', '❌', 'Error', message, formatLlmStatsHtml(data.llm_stats));
+    showToast(message, 'error');
+  }
+
+  function handleCompleteEvent(data = {}) {
+    state.isResearching = false;
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+    markResearchComplete();
+    const rate =
+      typeof data.citation_support_rate === 'number'
+        ? ` (Citation support: ${Math.round(data.citation_support_rate * 100)}%)`
+        : '';
+    const isDegraded = Boolean(data.degraded) || data.status === 'degraded';
+    const reasons = Array.isArray(data.degraded_reasons) && data.degraded_reasons.length
+      ? ` — ${data.degraded_reasons.join('; ')}`
+      : '';
+    if (isDegraded) {
+      addActivityEvent(
+        'error',
+        '⚠️',
+        'System',
+        `Research finished in degraded mode${rate}${reasons}`,
+        formatLlmStatsHtml(data.llm_stats)
+      );
+      showToast('Research finished in degraded mode', 'error');
+    } else {
+      addActivityEvent(
+        'complete',
+        '✅',
+        'System',
+        `Research complete!${rate}`,
+        formatLlmStatsHtml(data.llm_stats)
+      );
+      showToast('Research complete!', 'success');
+    }
     loadSessions();
   }
 

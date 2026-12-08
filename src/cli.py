@@ -25,9 +25,11 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Prompt
 from rich.table import Table
 
+from src.agents.writer import renumber_citations
 from src.graph import create_graph
 from src.persistence import get_checkpointer, get_session_manager
 from src.state import create_initial_state
+from src.utils.llm import llm_run_context, validate_startup_models
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -126,6 +128,9 @@ async def run_cli(query: str, max_iterations: int = 3) -> None:
         )
     )
 
+    # Validate Gemini models on startup (fail fast on 404 bad model name)
+    await validate_startup_models()
+
     # Initialize persistence
     checkpointer = await get_checkpointer()
     session_mgr = get_session_manager()
@@ -139,82 +144,151 @@ async def run_cli(query: str, max_iterations: int = 3) -> None:
     # Stream with HITL loop
     current_input: dict[str, Any] | Any = initial_state
     final_report = ""
+    pipeline_error: Exception | None = None
 
-    while True:
-        interrupted = False
+    with llm_run_context() as run_tracker:
+        while True:
+            interrupted = False
 
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console,
-            transient=True,
-        ) as progress:
-            task = progress.add_task("Researching...", total=None)
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+                transient=True,
+            ) as progress:
+                task = progress.add_task("Researching...", total=None)
 
-            try:
-                async for event in graph.astream(
-                    current_input, config=config, stream_mode="updates"
-                ):
-                    for node_name, node_output in event.items():
-                        status = node_output.get("status", "")
-                        progress.update(task, description=f"[cyan]{node_name}[/cyan] — {status}")
+                try:
+                    async for event in graph.astream(
+                        current_input, config=config, stream_mode="updates"
+                    ):
+                        for node_name, node_output in event.items():
+                            if node_name.startswith("__") or not isinstance(node_output, dict):
+                                continue
+                            status = node_output.get("status", "")
+                            progress.update(task, description=f"[cyan]{node_name}[/cyan] — {status}")
 
-                        # Display node-specific output
-                        if node_name == "web_searcher" and "search_results" in node_output:
-                            _display_search_results(node_output["search_results"])
+                            # Display node-specific output
+                            if node_name == "web_searcher" and "search_results" in node_output:
+                                _display_search_results(node_output["search_results"])
 
-                        elif node_name == "analyst" and "analysis" in node_output:
-                            _display_analysis(node_output["analysis"])
+                            elif node_name == "analyst" and "analysis" in node_output:
+                                _display_analysis(node_output["analysis"])
 
-                        elif node_name == "writer" and "report" in node_output:
-                            final_report = node_output["report"]
+                            elif node_name == "writer" and "report" in node_output:
+                                final_report = node_output["report"]
 
-                        elif node_name == "supervisor":
-                            console.print(_status_panel(status))
+                            elif node_name == "supervisor":
+                                console.print(_status_panel(status))
 
-                        # Show errors inline
-                        if "errors" in node_output and node_output["errors"]:
-                            for err in node_output["errors"]:
-                                console.print(f"[red]⚠ Error: {err}[/red]")
+                            # Show errors inline
+                            if "errors" in node_output and node_output["errors"]:
+                                for err in node_output["errors"]:
+                                    console.print(f"[red]⚠ Error: {err}[/red]")
 
-            except Exception as e:
-                console.print(f"[bold red]Pipeline error: {e}[/bold red]")
+                except Exception as e:
+                    pipeline_error = e
+                    console.print(f"[bold red]Pipeline error: {e}[/bold red]")
+                    break
+
+            # Check if the graph is done
+            state = await graph.aget_state(config)
+            if not state.next:
                 break
 
-        # Check if the graph is done
-        state = await graph.aget_state(config)
-        if not state.next:
-            break
-        
-        current_input = None
+            current_input = None
 
-        # If not interrupted, we're done
-        if not interrupted:
-            break
+            # If not interrupted, we're done
+            if not interrupted:
+                break
+
+    final_values = dict(state.values or {}) if "state" in locals() and state else {}
+    llm_stats = final_values.get("llm_stats") or run_tracker.to_dict()
+    per_node_failures = (llm_stats or {}).get("per_node_failures") or {}
+    degraded = bool(final_values.get("degraded")) or bool(
+        per_node_failures.get("analyst") or per_node_failures.get("critic")
+    )
+    degraded_reasons = list(final_values.get("degraded_reasons") or [])
 
     # ── Display final report ─────────────────────────────────
     if final_report:
+        final_sources = final_values.get("sources") or {}
+        final_report, citation_map = renumber_citations(final_report, final_sources)
+        retrieval_stats = final_values.get("retrieval_stats") or {
+            "retrieved_sources": len(final_sources),
+            "cited_sources": len(citation_map),
+        }
         console.print("\n")
         console.print(
             Panel(
                 Markdown(final_report),
-                title="📝 Research Report",
-                border_style="green",
+                title="⚠️ Research Report (DEGRADED)" if degraded else "📝 Research Report",
+                border_style="yellow" if degraded else "green",
                 width=100,
                 padding=(1, 2),
             )
         )
 
-        # Save session
+        # Save session with full sources, evidence, and citation metrics
+        support_rate = float(final_values.get("citation_support_rate", 0.0))
+        coverage = float(final_values.get("citation_coverage", 0.0))
+        final_status = "degraded" if degraded else "complete"
         await session_mgr.save_session(
             thread_id=thread_id,
             query=query,
-            status="complete",
+            status=final_status,
             report=final_report,
+            metadata={
+                "degraded": degraded,
+                "degraded_reasons": degraded_reasons,
+                "llm_stats": llm_stats,
+                "retrieval_stats": retrieval_stats,
+                "citation_map": citation_map,
+                "loop_exit_reason": final_values.get("loop_exit_reason", ""),
+            },
+            sources=final_sources,
+            evidence=final_values.get("evidence") or {},
+            citation_support_rate=support_rate,
+            citation_coverage=coverage,
         )
-        console.print(f"\n[dim]Session saved: {thread_id}[/dim]")
+        console.print(
+            f"\n[dim]Session saved: {thread_id} | Status: {final_status} | "
+            f"Sources cited/retrieved: {retrieval_stats.get('cited_sources', 0)}/{retrieval_stats.get('retrieved_sources', len(final_sources))} | "
+            f"Support: {support_rate:.0%} | Coverage: {coverage:.0%} | "
+            f"Exit: {final_values.get('loop_exit_reason') or 'complete'}[/dim]"
+        )
+        if degraded_reasons:
+            console.print(f"[yellow]Degraded reasons: {'; '.join(degraded_reasons)}[/yellow]")
     else:
+        if pipeline_error is not None:
+            await session_mgr.save_session(
+                thread_id=thread_id,
+                query=query,
+                status="failed",
+                metadata={
+                    "error": str(pipeline_error),
+                    "degraded": True,
+                    "llm_stats": llm_stats,
+                },
+            )
         console.print("[yellow]No report generated.[/yellow]")
+
+    # Show LLM + rate limiter telemetry
+    failures_str = (
+        ", ".join(f"{k}:{v}" for k, v in sorted((llm_stats.get("failures_by_status_code") or {}).items()))
+        or "none"
+    )
+    node_fail_str = (
+        ", ".join(f"{k}:{v}" for k, v in sorted(per_node_failures.items()))
+        or "none"
+    )
+    console.print(
+        f"[dim]LLM stats: calls={llm_stats.get('calls', 0)} | "
+        f"attempts={llm_stats.get('attempts', 0)} | "
+        f"retries={llm_stats.get('retries', 0)} | "
+        f"fallbacks={llm_stats.get('fallbacks_used', 0)} | "
+        f"failures=[{failures_str}] | node_failures=[{node_fail_str}][/dim]"
+    )
 
     # Show rate limiter stats
     try:
@@ -233,8 +307,17 @@ async def run_cli(query: str, max_iterations: int = 3) -> None:
 # ── Entrypoint ───────────────────────────────────────────────
 
 
+def _configure_windows_stdio() -> None:
+    """Ensure UTF-8 stdout/stderr on Windows consoles so Unicode/emojis do not fail."""
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> None:
     """CLI entrypoint with argument parsing."""
+    _configure_windows_stdio()
     parser = argparse.ArgumentParser(
         description="Multi-Agent Research Assistant CLI",
         formatter_class=argparse.RawDescriptionHelpFormatter,

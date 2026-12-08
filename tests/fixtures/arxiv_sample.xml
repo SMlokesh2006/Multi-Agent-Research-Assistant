@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <title type="html">ArXiv Query</title>
+  <entry>
+    <id>http://arxiv.org/abs/2401.12345v2</id>
+    <published>2024-01-22T18:00:00Z</published>
+    <title>Retrieval-Augmented Generation vs Fine-Tuning for Enterprise Domains</title>
+    <summary>We benchmark RAG and LoRA fine-tuning across 500 domain-specific tasks. RAG achieves 84% factual accuracy on dynamic knowledge bases while fine-tuning reduces latency by 35%.</summary>
+    <author><name>Alice Smith</name></author>
+    <author><name>Bob Jones</name></author>
+    <arxiv:primary_cat term="cs.CL"/>
+    <category term="cs.CL"/>
+    <category term="cs.IR"/>
+    <link href="http://arxiv.org/abs/2401.12345v2" rel="alternate" type="text/html"/>
+    <link title="pdf" href="http://arxiv.org/pdf/2401.12345v2" rel="related" type="application/pdf"/>
+  </entry>
+</feed>

@@ -1,7 +1,7 @@
-"""Token-bucket rate limiter for Gemini API calls.
+"""Token-bucket and interval rate limiters for external APIs (Gemini, arXiv, SEC EDGAR).
 
-Ensures we stay within the free tier RPM limits by throttling requests
-with exponential backoff and jitter.
+Ensures API requests stay within provider limits (e.g. Gemini 15 RPM,
+arXiv 1 req / 3s, SEC EDGAR < 10 req/s) with exponential backoff on 429/5xx.
 """
 
 from __future__ import annotations
@@ -11,28 +11,43 @@ import logging
 import random
 import time
 
+import httpx
+
 logger = logging.getLogger(__name__)
 
 
 class RateLimiter:
-    """Token-bucket rate limiter with async support.
+    """Token-bucket + minimum-interval rate limiter with async retry support.
 
     Args:
-        rpm: Maximum requests per minute.
-        max_retries: Maximum number of retries on rate-limit errors.
+        rpm: Maximum requests per minute (when ``rps`` is not set).
+        max_retries: Maximum number of retries on transient / rate-limit errors.
         base_delay: Base delay in seconds for exponential backoff.
+        min_interval: Minimum elapsed seconds enforced between consecutive requests.
+        rps: Optional requests-per-second cap (overrides ``rpm`` refill rate when set).
     """
 
-    def __init__(self, rpm: int = 15, max_retries: int = 5, base_delay: float = 2.0):
+    def __init__(
+        self,
+        rpm: int = 15,
+        max_retries: int = 5,
+        base_delay: float = 2.0,
+        min_interval: float = 0.0,
+        rps: float | None = None,
+    ):
         self.rpm = rpm
+        self.rps = rps
         self.max_retries = max_retries
         self.base_delay = base_delay
+        self.min_interval = max(0.0, float(min_interval))
 
         # Token bucket state
-        self._tokens = float(rpm)
-        self._max_tokens = float(rpm)
-        self._refill_rate = rpm / 60.0  # tokens per second
+        capacity = float(rps) if rps is not None else float(rpm)
+        self._tokens = capacity
+        self._max_tokens = capacity
+        self._refill_rate = float(rps) if rps is not None else (rpm / 60.0)
         self._last_refill = time.monotonic()
+        self._last_request_at = 0.0
         self._lock = asyncio.Lock()
 
         # Stats
@@ -48,18 +63,21 @@ class RateLimiter:
         self._last_refill = now
 
     async def acquire(self) -> None:
-        """Acquire a token, waiting if necessary.
-
-        Blocks until a token is available, ensuring we don't exceed RPM.
-        """
+        """Acquire a token and respect ``min_interval``, waiting if necessary."""
         async with self._lock:
+            if self.min_interval > 0 and self._last_request_at > 0:
+                since_last = time.monotonic() - self._last_request_at
+                if since_last < self.min_interval:
+                    wait_for_interval = self.min_interval - since_last
+                    self.total_waits += 1
+                    self.total_wait_time += wait_for_interval
+                    await asyncio.sleep(wait_for_interval)
+
             self._refill()
 
             if self._tokens < 1.0:
-                # Calculate wait time until a token is available
                 wait_time = (1.0 - self._tokens) / self._refill_rate
-                # Add small jitter to prevent thundering herd
-                jitter = random.uniform(0, 0.5)
+                jitter = random.uniform(0, 0.25)
                 total_wait = wait_time + jitter
 
                 logger.info(f"Rate limiter: waiting {total_wait:.1f}s (tokens={self._tokens:.2f})")
@@ -70,21 +88,36 @@ class RateLimiter:
                 self._refill()
 
             self._tokens -= 1.0
+            self._last_request_at = time.monotonic()
             self.total_requests += 1
 
+    @staticmethod
+    def _is_retryable(exc: Exception) -> bool:
+        """Return True for HTTP 429/5xx, timeouts, and LLM rate-limit messages."""
+        if isinstance(exc, httpx.HTTPStatusError):
+            status = exc.response.status_code
+            return status == 429 or 500 <= status < 600
+        if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
+            return True
+
+        error_msg = str(exc).lower()
+        return any(
+            phrase in error_msg
+            for phrase in [
+                "rate limit",
+                "429",
+                "500",
+                "502",
+                "503",
+                "504",
+                "quota",
+                "resource exhausted",
+                "temporarily unavailable",
+            ]
+        )
+
     async def execute_with_retry(self, coro_factory, *args, **kwargs):
-        """Execute an async function with rate limiting and retry logic.
-
-        Args:
-            coro_factory: A callable that returns a coroutine when called.
-            *args, **kwargs: Arguments passed to the callable.
-
-        Returns:
-            The result of the coroutine.
-
-        Raises:
-            Exception: After max_retries is exhausted.
-        """
+        """Execute an async callable with rate limiting and exponential backoff."""
         last_exception = None
 
         for attempt in range(self.max_retries + 1):
@@ -94,21 +127,13 @@ class RateLimiter:
                 return await coro_factory(*args, **kwargs)
             except Exception as e:
                 last_exception = e
-                error_msg = str(e).lower()
 
-                # Check if it's a rate limit error (retry) vs other error (raise)
-                is_rate_limit = any(
-                    phrase in error_msg
-                    for phrase in ["rate limit", "429", "quota", "resource exhausted"]
-                )
-
-                if not is_rate_limit or attempt >= self.max_retries:
+                if not self._is_retryable(e) or attempt >= self.max_retries:
                     raise
 
-                # Exponential backoff with jitter
-                delay = self.base_delay * (2**attempt) + random.uniform(0, 1)
+                delay = self.base_delay * (2**attempt) + random.uniform(0, 0.5)
                 logger.warning(
-                    f"Rate limited (attempt {attempt + 1}/{self.max_retries}), "
+                    f"Retryable error (attempt {attempt + 1}/{self.max_retries}), "
                     f"retrying in {delay:.1f}s: {e}"
                 )
                 await asyncio.sleep(delay)
@@ -126,14 +151,31 @@ class RateLimiter:
         }
 
 
-# ── Singleton for global use ─────────────────────────────────
+# ── Named bucket registry ────────────────────────────────────
 
-_global_limiter: RateLimiter | None = None
+_limiters: dict[str, RateLimiter] = {}
 
 
-def get_rate_limiter(rpm: int = 15) -> RateLimiter:
-    """Get or create the global rate limiter instance."""
-    global _global_limiter
-    if _global_limiter is None:
-        _global_limiter = RateLimiter(rpm=rpm)
-    return _global_limiter
+def get_rate_limiter(
+    rpm: int = 15,
+    name: str = "gemini",
+    min_interval: float = 0.0,
+    rps: float | None = None,
+    max_retries: int = 5,
+    base_delay: float = 2.0,
+) -> RateLimiter:
+    """Get or create a named rate-limiter bucket (default: ``'gemini'``)."""
+    if name not in _limiters:
+        _limiters[name] = RateLimiter(
+            rpm=rpm,
+            max_retries=max_retries,
+            base_delay=base_delay,
+            min_interval=min_interval,
+            rps=rps,
+        )
+    return _limiters[name]
+
+
+def reset_rate_limiters() -> None:
+    """Clear all cached rate-limiter buckets (primarily for tests)."""
+    _limiters.clear()

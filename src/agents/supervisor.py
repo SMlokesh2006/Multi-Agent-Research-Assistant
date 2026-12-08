@@ -23,9 +23,14 @@ from langgraph.types import Send
 
 from src.config import settings
 from src.state import AnalysisResult, ResearchState
-from src.utils import extract_text_content
 from src.utils.cache import get_cache
-from src.utils.rate_limiter import get_rate_limiter
+from src.utils.llm import (
+    LLMCallError,
+    LLMStructuredOutputError,
+    build_chat_model,
+    invoke_llm,
+    track_llm_node,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -160,14 +165,9 @@ Always call exactly ONE tool per response.
 # ── Helpers ──────────────────────────────────────────────────
 
 
-def _build_llm() -> ChatGoogleGenerativeAI:
+def _build_llm(model: str | None = None) -> ChatGoogleGenerativeAI:
     """Create a Gemini Flash LLM instance configured for tool calling."""
-    return ChatGoogleGenerativeAI(
-        model=settings.gemini.model,
-        temperature=0.1,  # Low temperature for deterministic routing
-        max_output_tokens=1024,  # Routing decisions are short
-        google_api_key=settings.google_api_key,
-    )
+    return build_chat_model(model=model, temperature=0.1, max_output_tokens=1024)
 
 
 def _build_state_summary(state: ResearchState) -> str:
@@ -220,8 +220,6 @@ async def plan_research(query: str) -> list[str]:
     Returns:
         List of 2-4 search query strings.
     """
-    llm = _build_llm()
-    limiter = get_rate_limiter(rpm=settings.gemini.rpm_limit)
     cache = get_cache(
         db_path=settings.cache.db_path,
         search_ttl_hours=settings.cache.search_ttl_hours,
@@ -245,32 +243,36 @@ async def plan_research(query: str) -> list[str]:
         f"JSON array of search queries:"
     )
 
-    async def _invoke():
-        response = await llm.ainvoke(prompt)
-        return extract_text_content(response.content)
+    raw = await invoke_llm(
+        node="supervisor",
+        prompt=prompt,
+        build_llm=_build_llm,
+        extract_text=True,
+    )
+    text = raw.strip()
+    if "```" in text:
+        parts = text.split("```")
+        if len(parts) >= 3:
+            text = parts[1]
+            if text.startswith("json"):
+                text = text[4:]
+    text = text.strip()
 
+    logger.info(f"plan_research: LLM response: {text[:100]}...")
     try:
-        raw = await limiter.execute_with_retry(_invoke)
-        text = raw.strip()
-        
-        # Robustly extract JSON from potential markdown fences
-        if "```" in text:
-            parts = text.split("```")
-            if len(parts) >= 3:
-                text = parts[1]
-                if text.startswith("json"):
-                    text = text[4:]
-        text = text.strip()
-
-        logger.info(f"plan_research: LLM response: {text[:100]}...")
         queries = json.loads(text)
-        
-        if not isinstance(queries, list) or not queries:
-            logger.warning("plan_research: LLM returned empty or non-list, falling back")
-            queries = [query]
-    except Exception as exc:
-        logger.error(f"plan_research: failed to parse or generate queries: {exc}")
-        queries = [query]
+    except json.JSONDecodeError as exc:
+        raise LLMStructuredOutputError(
+            f"Supervisor plan_research failed to parse JSON: {exc}",
+            node="supervisor",
+            original_error=exc,
+        ) from exc
+
+    if not isinstance(queries, list) or not queries:
+        raise LLMStructuredOutputError(
+            "Supervisor plan_research returned empty or non-list queries",
+            node="supervisor",
+        )
 
     # Ensure we have 1-4 valid strings
     queries = [str(q).strip() for q in queries if q][:4]
@@ -345,9 +347,6 @@ async def supervisor(state: ResearchState) -> dict[str, Any]:
         }
 
     # ── LLM-based routing for all other states ───────────────
-    llm = _build_llm()
-    limiter = get_rate_limiter(rpm=settings.gemini.rpm_limit)
-
     state_summary = _build_state_summary(state)
     messages = [
         SystemMessage(content=_SUPERVISOR_SYSTEM),
@@ -356,24 +355,17 @@ async def supervisor(state: ResearchState) -> dict[str, Any]:
         ),
     ]
 
-    try:
+    with track_llm_node("supervisor") as tracker:
+        response = await invoke_llm(
+            node="supervisor",
+            prompt=messages,
+            build_llm=_build_llm,
+            invoke_kwargs={"tools": _SUPERVISOR_TOOLS},
+        )
 
-        async def _invoke():
-            return await llm.ainvoke(
-                messages,
-                tools=_SUPERVISOR_TOOLS,
-            )
-
-        response = await limiter.execute_with_retry(_invoke)
-
-    except Exception as exc:
-        error_msg = f"supervisor: LLM routing failed: {exc}"
-        logger.error(error_msg)
-        # Deterministic fallback based on state
-        return _fallback_route(state)
-
-    # ── Parse tool call from response ────────────────────────
-    return _parse_tool_call(response, state)
+    out = _parse_tool_call(response, state)
+    out["llm_stats"] = tracker.delta
+    return out
 
 
 def _parse_tool_call(response: Any, state: ResearchState) -> dict[str, Any]:

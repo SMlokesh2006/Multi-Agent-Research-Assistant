@@ -20,10 +20,12 @@ logger = logging.getLogger(__name__)
 class ResponseCache:
     """Async SQLite cache with TTL expiration.
 
-    Three namespaces:
+    Namespaces:
     - search: Tavily search results keyed by query
     - page: Scraped page content keyed by URL
     - llm: LLM responses keyed by prompt hash
+    - arxiv: arXiv Atom feeds and full-text HTML extractions
+    - edgar: SEC EDGAR ticker map, search responses, and filing texts
     """
 
     def __init__(
@@ -32,12 +34,16 @@ class ResponseCache:
         search_ttl_hours: int = 24,
         page_ttl_hours: int = 168,
         llm_ttl_hours: int = 72,
+        arxiv_ttl_hours: int = 24,
+        edgar_ttl_hours: int = 720,
     ):
         self.db_path = db_path
         self.ttl_map = {
             "search": search_ttl_hours * 3600,
             "page": page_ttl_hours * 3600,
             "llm": llm_ttl_hours * 3600,
+            "arxiv": arxiv_ttl_hours * 3600,
+            "edgar": edgar_ttl_hours * 3600,
         }
         self._initialized = False
         self._lock = asyncio.Lock()
@@ -197,6 +203,8 @@ def get_cache(
     search_ttl_hours: int = 24,
     page_ttl_hours: int = 168,
     llm_ttl_hours: int = 72,
+    arxiv_ttl_hours: int = 24,
+    edgar_ttl_hours: int = 720,
 ) -> ResponseCache:
     """Get or create the global cache instance."""
     global _global_cache
@@ -206,5 +214,7 @@ def get_cache(
             search_ttl_hours=search_ttl_hours,
             page_ttl_hours=page_ttl_hours,
             llm_ttl_hours=llm_ttl_hours,
+            arxiv_ttl_hours=arxiv_ttl_hours,
+            edgar_ttl_hours=edgar_ttl_hours,
         )
     return _global_cache

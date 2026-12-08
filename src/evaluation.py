@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 
@@ -170,22 +171,19 @@ async def _evaluate_criterion(
     Returns:
         A ``CriterionScore`` with the LLM's judgment.
     """
-    from langchain_google_genai import ChatGoogleGenerativeAI
-
-    from src.utils.rate_limiter import get_rate_limiter
-
-    llm = ChatGoogleGenerativeAI(
-        model=settings.gemini.model,
-        temperature=0.1,  # Low temp for consistent judging
-        google_api_key=settings.google_api_key,
-    )
+    from src.utils.llm import build_chat_model, invoke_llm
 
     prompt = criterion.prompt_template.format(query=query, report=report)
-    rate_limiter = get_rate_limiter()
 
     try:
-        response = await rate_limiter.execute_with_retry(llm.ainvoke, prompt)
-        content = extract_text_content(response.content).strip()
+        content = (
+            await invoke_llm(
+                node="evaluation",
+                prompt=prompt,
+                build_llm=lambda model=None: build_chat_model(model=model, temperature=0.1),
+                extract_text=True,
+            )
+        ).strip()
 
         # Parse JSON response — handle markdown fences
         if content.startswith("```"):
@@ -388,6 +386,11 @@ def print_evaluation_summary(results: list[EvaluationResult]) -> None:
 
 def main() -> None:
     """Run evaluations from the command line."""
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+
     if not os.getenv("LANGSMITH_API_KEY") and not os.getenv("GOOGLE_API_KEY"):
         print("⚠ Neither LANGSMITH_API_KEY nor GOOGLE_API_KEY is set.")
         print("  Set at least GOOGLE_API_KEY to run evaluations.")
@@ -416,7 +419,7 @@ def main() -> None:
 
     # Optionally save results to file
     output_path = "evaluation_results.json"
-    with open(output_path, "w") as f:
+    with open(output_path, "w", encoding="utf-8") as f:
         json.dump([r.to_dict() for r in results], f, indent=2)
     print(f"\nDetailed results saved to {output_path}")
 
